@@ -121,7 +121,7 @@ const authenticate = (req, res, next) => {
 // ==========================================
 // FRONTEND UI (HTML/CSS/JS)
 // ==========================================
-app.get('/', (req, res) => {
+app.get(['/', '/login', '/profile', '/orders', '/admin', '/order-details'], (req, res) => {
   res.send(`
     <!DOCTYPE html>
     <html>
