@@ -1,50 +1,100 @@
 const express = require('express');
 const { Pool } = require('pg');
 const cors = require('cors');
+const cookieParser = require('cookie-parser');
+const jwt = require('jsonwebtoken');
+const bcrypt = require('bcryptjs');
 
 const app = express();
 app.use(express.json());
-app.use(cors()); 
+app.use(cors());
+app.use(cookieParser());
+
+const JWT_SECRET = 'super_secret_key_change_in_production';
 
 const pool = new Pool({
   connectionString: process.env.DATABASE_URL,
   ssl: { rejectUnauthorized: false }
 });
 
-// Initialize Database
+// ==========================================
+// DATABASE SETUP & SEEDING
+// ==========================================
 async function initDb() {
   try {
     await pool.query(`
       CREATE TABLE IF NOT EXISTS users (
         id SERIAL PRIMARY KEY,
-        username TEXT UNIQUE NOT NULL,
+        email TEXT UNIQUE NOT NULL,
         password TEXT NOT NULL,
-        email TEXT NOT NULL,
+        phone TEXT,
+        address TEXT,
         role TEXT DEFAULT 'user'
       );
-    `);
-    await pool.query(`
+      CREATE TABLE IF NOT EXISTS products (
+        id SERIAL PRIMARY KEY,
+        name TEXT NOT NULL,
+        description TEXT,
+        price DECIMAL(10, 2) NOT NULL
+      );
       CREATE TABLE IF NOT EXISTS orders (
         id SERIAL PRIMARY KEY,
         user_id INTEGER REFERENCES users(id),
-        item TEXT NOT NULL,
-        price DECIMAL(10, 2) NOT NULL
+        total DECIMAL(10, 2) NOT NULL,
+        status TEXT DEFAULT 'Processing',
+        created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+      );
+      CREATE TABLE IF NOT EXISTS order_items (
+        id SERIAL PRIMARY KEY,
+        order_id INTEGER REFERENCES orders(id),
+        product_name TEXT,
+        quantity INTEGER,
+        price DECIMAL(10, 2)
       );
     `);
 
     const res = await pool.query('SELECT COUNT(*) FROM users');
     if (parseInt(res.rows[0].count) === 0) {
+      // Create Users
+      const adminHash = await bcrypt.hash('admin123', 10);
+      const aliceHash = await bcrypt.hash('alice123', 10);
+      const bobHash = await bcrypt.hash('bob123', 10);
+
       await pool.query(`
-        INSERT INTO users (username, password, email, role) VALUES
-        ('admin', 'admin123', 'admin@example.com', 'admin'),
-        ('alice', 'password123', 'alice@example.com', 'user'),
-        ('bob', 'password456', 'bob@example.com', 'user');
+        INSERT INTO users (email, password, phone, address, role) VALUES
+        ('admin@vulnshop.com', $1, '555-0000', '1 Admin Way', 'admin'),
+        ('alice@example.com', $2, '555-1234', '123 Alice St', 'user'),
+        ('bob@example.com', $3, '555-9876', '456 Bob Ave', 'user');
+      `, [adminHash, aliceHash, bobHash]);
+
+      // Create Products
+      await pool.query(`
+        INSERT INTO products (name, description, price) VALUES
+        ('MacBook Pro 16"', 'M3 Max, 64GB RAM', 3499.99),
+        ('Sony WH-1000XM5', 'Noise Cancelling Headphones', 399.99),
+        ('Mechanical Keyboard', 'RGB, Cherry MX Switches', 149.99),
+        ('Logitech MX Master 3', 'Ergonomic Wireless Mouse', 99.99);
+      `);
+
+      // Create Orders
+      // Order 1 for Alice (user_id 2)
+      await pool.query(`
+        INSERT INTO orders (user_id, total, status) VALUES (2, 3899.98, 'Shipped');
       `);
       await pool.query(`
-        INSERT INTO orders (user_id, item, price) VALUES
-        (2, 'MacBook Pro', 1999.99),
-        (2, 'Noise Cancelling Headphones', 299.99),
-        (3, 'Mechanical Keyboard', 149.99);
+        INSERT INTO order_items (order_id, product_name, quantity, price) VALUES
+        (1, 'MacBook Pro 16"', 1, 3499.99),
+        (1, 'Sony WH-1000XM5', 1, 399.99);
+      `);
+
+      // Order 2 for Bob (user_id 3)
+      await pool.query(`
+        INSERT INTO orders (user_id, total, status) VALUES (3, 249.98, 'Processing');
+      `);
+      await pool.query(`
+        INSERT INTO order_items (order_id, product_name, quantity, price) VALUES
+        (2, 'Mechanical Keyboard', 1, 149.99),
+        (2, 'Logitech MX Master 3', 1, 99.99);
       `);
     }
   } catch (err) {
@@ -54,6 +104,21 @@ async function initDb() {
 initDb();
 
 // ==========================================
+// AUTHENTICATION MIDDLEWARE
+// ==========================================
+const authenticate = (req, res, next) => {
+  const token = req.cookies.token;
+  if (!token) return res.status(401).json({ error: 'Unauthorized' });
+  try {
+    const decoded = jwt.verify(token, JWT_SECRET);
+    req.user = decoded; // { id, role }
+    next();
+  } catch (err) {
+    res.status(401).json({ error: 'Invalid token' });
+  }
+};
+
+// ==========================================
 // FRONTEND UI (HTML/CSS/JS)
 // ==========================================
 app.get('/', (req, res) => {
@@ -61,45 +126,158 @@ app.get('/', (req, res) => {
     <!DOCTYPE html>
     <html>
     <head>
-      <title>VulnShop - Login</title>
+      <title>VulnShop</title>
       <style>
-        body { font-family: Arial, sans-serif; background: #f4f4f9; display: flex; justify-content: center; align-items: center; height: 100vh; margin: 0; }
-        .card { background: white; padding: 30px; border-radius: 8px; box-shadow: 0 4px 8px rgba(0,0,0,0.1); width: 300px; }
-        h2 { text-align: center; color: #333; }
-        input { width: 100%; padding: 10px; margin: 10px 0; border: 1px solid #ccc; border-radius: 4px; box-sizing: border-box; }
-        button { width: 100%; padding: 10px; background: #28a745; color: white; border: none; border-radius: 4px; cursor: pointer; font-size: 16px; }
-        button:hover { background: #218838; }
-        #error { color: red; text-align: center; font-size: 14px; display: none; }
+        body { font-family: 'Segoe UI', Tahoma, Geneva, Verdana, sans-serif; margin: 0; background: #eaeded; }
+        .navbar { background: #131921; color: white; padding: 15px 20px; display: flex; justify-content: space-between; align-items: center; }
+        .navbar a { color: white; text-decoration: none; margin-left: 20px; font-weight: bold; }
+        .container { max-width: 1000px; margin: 20px auto; padding: 20px; background: white; border-radius: 8px; box-shadow: 0 1px 3px rgba(0,0,0,0.1); }
+        .grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(200px, 1fr)); gap: 20px; }
+        .product { border: 1px solid #ddd; padding: 15px; border-radius: 5px; text-align: center; }
+        .product h3 { margin: 10px 0; font-size: 18px; }
+        .product .price { color: #B12704; font-size: 20px; font-weight: bold; }
+        .btn { background: #f0c14b; border: 1px solid #a88734; padding: 8px 15px; border-radius: 4px; cursor: pointer; margin-top: 10px; font-weight: bold; }
+        .btn:hover { background: #ddb347; }
+        .order-box { border: 1px solid #ddd; margin-bottom: 15px; border-radius: 5px; }
+        .order-header { background: #f3f3f3; padding: 10px; display: flex; justify-content: space-between; border-bottom: 1px solid #ddd; font-size: 14px; }
+        .order-body { padding: 15px; }
+        input, select { padding: 8px; margin: 5px 0; width: 100%; box-sizing: border-box; }
       </style>
     </head>
     <body>
-      <div class="card">
-        <h2>VulnShop Login</h2>
-        <div id="error"></div>
-        <input type="text" id="username" placeholder="Username (alice or bob)" value="alice">
-        <input type="password" id="password" placeholder="Password" value="password123">
-        <button onclick="login()">Login</button>
+      <div class="navbar">
+        <h2><a href="/">VulnShop</a></h2>
+        <div id="nav-links">
+          <a href="/">Products</a>
+          <a href="/profile">Profile</a>
+          <a href="/orders">My Orders</a>
+          <a href="/admin">Admin</a>
+          <a href="#" onclick="logout()">Logout</a>
+        </div>
       </div>
+      <div class="container" id="app"></div>
+
       <script>
+        // Simple Router
+        const path = window.location.pathname;
+        const app = document.getElementById('app');
+
+        async function fetchApi(endpoint, options = {}) {
+          const res = await fetch(endpoint, { ...options, credentials: 'same-origin' });
+          return await res.json();
+        }
+
+        function logout() {
+          document.cookie = "token=; expires=Thu, 01 Jan 1970 00:00:00 UTC; path=/;";
+          window.location.href = '/login';
+        }
+
+        async function init() {
+          if (path === '/login') return renderLogin();
+          if (path === '/') return renderProducts();
+          if (path === '/profile') return renderProfile();
+          if (path === '/orders') return renderOrders();
+          if (path === '/admin') return renderAdmin();
+        }
+
+        // --- RENDERERS ---
+        function renderLogin() {
+          app.innerHTML = \`
+            <h2>Login to VulnShop</h2>
+            <input type="email" id="email" placeholder="Email (alice@example.com)">
+            <input type="password" id="password" placeholder="Password (alice123)">
+            <button class="btn" onclick="login()">Login</button>
+          \`;
+        }
+
+        async function renderProducts() {
+          const products = await fetchApi('/api/products');
+          app.innerHTML = '<h2>Featured Products</h2><div class="grid">' + 
+            products.map(p => \`
+              <div class="product">
+                <h3>\${p.name}</h3>
+                <p>\${p.description}</p>
+                <div class="price">$\${p.price}</div>
+                <button class="btn" onclick="addToCart(\${p.id})">Add to Cart</button>
+              </div>
+            \`).join('') + '</div>';
+        }
+
+        async function renderProfile() {
+          // VULNERABILITY: Fetches based on URL ID without verifying session
+          const urlParams = new URLSearchParams(window.location.search);
+          const userId = urlParams.get('id') || 2; // Defaults to Alice (2)
+          
+          const data = await fetchApi('/api/user/' + userId);
+          if (data.error) return app.innerHTML = '<h2>Error: ' + data.error + '</h2>';
+
+          app.innerHTML = \`
+            <h2>My Profile</h2>
+            <p><b>User ID:</b> \${data.id}</p>
+            <p><b>Email:</b> \${data.email}</p>
+            <p><b>Phone:</b> \${data.phone}</p>
+            <p><b>Address:</b> \${data.address}</p>
+          \`;
+        }
+
+        async function renderOrders() {
+          const orders = await fetchApi('/api/orders');
+          if (orders.error) return app.innerHTML = '<h2>Error: ' + orders.error + '</h2>';
+
+          app.innerHTML = '<h2>My Orders</h2>' + 
+            orders.map(o => \`
+              <div class="order-box">
+                <div class="order-header">
+                  <span>Order #\${o.id}</span>
+                  <span>Total: $\${o.total}</span>
+                  <span>Status: \${o.status}</span>
+                </div>
+                <div class="order-body">
+                  <a href="/order-details?id=\${o.id}">View Details</a>
+                </div>
+              </div>
+            \`).join('');
+        }
+
+        async function renderAdmin() {
+          // VULNERABILITY: Missing Admin role check
+          const users = await fetchApi('/api/admin/users');
+          if (users.error) return app.innerHTML = '<h2>Error: ' + users.error + '</h2>';
+
+          app.innerHTML = '<h2>Admin Dashboard - All Users</h2><pre>' + JSON.stringify(users, null, 2) + '</pre>';
+        }
+
+        // --- ACTIONS ---
         async function login() {
-          const u = document.getElementById('username').value;
-          const p = document.getElementById('password').value;
+          const email = document.getElementById('email').value;
+          const password = document.getElementById('password').value;
           const res = await fetch('/api/login', {
             method: 'POST',
             headers: {'Content-Type': 'application/json'},
-            body: JSON.stringify({username: u, password: p})
+            body: JSON.stringify({email, password})
           });
-          const data = await res.json();
-          if (res.ok) {
-            localStorage.setItem('token', data.token);
-            localStorage.setItem('role', data.role);
-            // VULNERABILITY: Storing ID in local storage for easy manipulation
-            localStorage.setItem('userId', atob(data.token).split(':')[1]);
-            window.location.href = '/dashboard';
-          } else {
-            document.getElementById('error').style.display = 'block';
-            document.getElementById('error').innerText = data.error;
-          }
+          if (res.ok) window.location.href = '/orders';
+          else alert('Login failed');
+        }
+
+        function addToCart(id) { alert('Added product ' + id + ' to cart!'); }
+
+        // Handle Order Details routing
+        if (path === '/order-details') {
+          const urlParams = new URLSearchParams(window.location.search);
+          const orderId = urlParams.get('id');
+          fetchApi('/api/order/' + orderId).then(data => {
+            if(data.error) return app.innerHTML = '<h2>' + data.error + '</h2>';
+            app.innerHTML = \`
+              <h2>Order #\${data.id} Details</h2>
+              <p><b>Status:</b> \${data.status}</p>
+              <p><b>Total:</b> $\${data.total}</p>
+              <h3>Items:</h3>
+              <ul>\${data.items.map(i => '<li>' + i.product_name + ' - $' + i.price + '</li>').join('')}</ul>
+            \`;
+          });
+        } else {
+          init();
         }
       </script>
     </body>
@@ -107,154 +285,79 @@ app.get('/', (req, res) => {
   `);
 });
 
-app.get('/dashboard', (req, res) => {
-  res.send(`
-    <!DOCTYPE html>
-    <html>
-    <head>
-      <title>VulnShop - Dashboard</title>
-      <style>
-        body { font-family: Arial, sans-serif; background: #f4f4f9; margin: 0; padding: 20px; }
-        .container { max-width: 800px; margin: auto; background: white; padding: 20px; border-radius: 8px; box-shadow: 0 4px 8px rgba(0,0,0,0.1); }
-        .header { display: flex; justify-content: space-between; align-items: center; border-bottom: 2px solid #eee; padding-bottom: 10px; margin-bottom: 20px; }
-        .order { background: #f9f9f9; padding: 15px; margin-bottom: 10px; border-left: 4px solid #28a745; }
-        .admin-btn { background: #dc3545; color: white; padding: 10px; text-decoration: none; border-radius: 4px; }
-        input, button { padding: 8px; margin-top: 10px; }
-      </style>
-    </head>
-    <body>
-      <div class="container">
-        <div class="header">
-          <h2>Welcome to your Dashboard</h2>
-          <a href="/" onclick="localStorage.clear()">Logout</a>
-        </div>
-        
-        <h3>Your Orders:</h3>
-        <div id="orders">Loading...</div>
-
-        <h3 style="margin-top: 30px;">Update Email</h3>
-        <input type="text" id="newEmail" placeholder="New Email" value="new@test.com">
-        <button onclick="updateEmail()">Update Email</button>
-
-        <h3 style="margin-top: 30px;">Admin Panel</h3>
-        <a href="/admin" class="admin-btn">Go to Admin Dashboard</a>
-      </div>
-
-      <script>
-        const token = localStorage.getItem('token');
-        const userId = localStorage.getItem('userId');
-
-        // Fetch orders
-        async function loadOrders() {
-          const res = await fetch('/api/orders/' + userId, {
-            headers: {'Authorization': 'Bearer ' + token}
-          });
-          const orders = await res.json();
-          document.getElementById('orders').innerHTML = orders.map(o => 
-            \`<div class="order"><b>\${o.item}</b> - $\${o.price}</div>\`
-          ).join('');
-        }
-
-        // Update email (VULNERABLE: Mass Assignment / BAC)
-        async function updateEmail() {
-          const email = document.getElementById('newEmail').value;
-          const res = await fetch('/api/users/' + userId + '/email', {
-            method: 'PUT',
-            headers: {'Authorization': 'Bearer ' + token, 'Content-Type': 'application/json'},
-            body: JSON.stringify({email: email})
-          });
-          const data = await res.json();
-          alert(data.message || data.error);
-        }
-
-        loadOrders();
-      </script>
-    </body>
-    </html>
-  `);
-});
-
-app.get('/admin', (req, res) => {
-  res.send(`
-    <!DOCTYPE html>
-    <html>
-    <head><title>Admin Panel</title></head>
-    <body style="font-family: Arial; padding: 20px;">
-      <h1 style="color: red;">Admin Dashboard</h1>
-      <div id="data">Loading...</div>
-      <script>
-        const token = localStorage.getItem('token');
-        fetch('/api/admin/dashboard', {headers: {'Authorization': 'Bearer ' + token}})
-          .then(res => res.json())
-          .then(data => {
-             document.getElementById('data').innerHTML = '<pre>' + JSON.stringify(data, null, 2) + '</pre>';
-          });
-      </script>
-    </body>
-    </html>
-  `);
-});
+// Serve the SPA for any other routes
+app.get('/login', (req, res) => res.redirect('/'));
+app.get('/profile', (req, res) => res.redirect('/'));
+app.get('/orders', (req, res) => res.redirect('/'));
+app.get('/admin', (req, res) => res.redirect('/'));
+app.get('/order-details', (req, res) => res.redirect('/'));
 
 // ==========================================
-// BACKEND API (VULNERABLE ENDPOINTS)
+// BACKEND API ENDPOINTS
 // ==========================================
 
 app.post('/api/login', async (req, res) => {
-  const { username, password } = req.body;
+  const { email, password } = req.body;
   try {
-    const result = await pool.query('SELECT * FROM users WHERE username = $1 AND password = $2', [username, password]);
+    const result = await pool.query('SELECT * FROM users WHERE email = $1', [email]);
     if (result.rows.length > 0) {
       const user = result.rows[0];
-      const token = Buffer.from(`user:${user.id}`).toString('base64');
-      res.json({ token, role: user.role });
+      const valid = await bcrypt.compare(password, user.password);
+      if (valid) {
+        const token = jwt.sign({ id: user.id, role: user.role }, JWT_SECRET, { expiresIn: '1h' });
+        // PRODUCTION STYLE COOKIE
+        res.cookie('token', token, { httpOnly: true, sameSite: 'strict' });
+        res.json({ success: true, role: user.role });
+      } else {
+        res.status(401).json({ error: 'Invalid credentials' });
+      }
     } else {
-      res.status(401).json({ error: 'Invalid credentials' });
+      res.status(401).json({ error: 'User not found' });
     }
-  } catch (err) {
-    res.status(500).json({ error: err.message });
-  }
+  } catch (err) { res.status(500).json({ error: err.message }); }
 });
 
-// A01: IDOR - No ownership check
-app.get('/api/orders/:userId', async (req, res) => {
+app.get('/api/products', async (req, res) => {
+  const result = await pool.query('SELECT * FROM products');
+  res.json(result.rows);
+});
+
+// VULNERABILITY 1: IDOR - Any user can read any profile by changing the ID in the URL
+app.get('/api/user/:id', authenticate, async (req, res) => {
   try {
-    const result = await pool.query('SELECT * FROM orders WHERE user_id = $1', [req.params.userId]);
+    const result = await pool.query('SELECT id, email, phone, address, role FROM users WHERE id = $1', [req.params.id]);
+    res.json(result.rows[0] || { error: 'User not found' });
+  } catch (err) { res.status(500).json({ error: err.message }); }
+});
+
+// SECURE: Gets own orders
+app.get('/api/orders', authenticate, async (req, res) => {
+  try {
+    const result = await pool.query('SELECT * FROM orders WHERE user_id = $1', [req.user.id]);
     res.json(result.rows);
-  } catch (err) {
-    res.status(500).json({ error: err.message });
-  }
+  } catch (err) { res.status(500).json({ error: err.message }); }
 });
 
-// A01: BAC - Missing Admin Role check
-app.get('/api/admin/dashboard', async (req, res) => {
-  const authHeader = req.headers.authorization;
-  if (!authHeader) return res.status(401).json({ error: 'Missing token' });
+// VULNERABILITY 2: IDOR - Any user can read any order by changing the Order ID
+app.get('/api/order/:id', authenticate, async (req, res) => {
   try {
-    const userId = Buffer.from(authHeader.split(' ')[1], 'base64').toString().split(':')[1];
-    const userRes = await pool.query('SELECT role FROM users WHERE id = $1', [userId]);
-    if (userRes.rows.length === 0) return res.status(401).json({ error: 'Invalid token' });
-    // VULNERABILITY: No check if role === 'admin'
-    const totalOrders = await pool.query('SELECT COUNT(*) FROM orders');
-    res.json({ message: 'Admin Access Granted', totalOrders: totalOrders.rows[0].count, secret: 'DB_PASSWORD=supersecret' });
-  } catch (err) {
-    res.status(500).json({ error: err.message });
-  }
+    const order = await pool.query('SELECT * FROM orders WHERE id = $1', [req.params.id]);
+    if (order.rows.length === 0) return res.status(404).json({ error: 'Order not found' });
+    
+    const items = await pool.query('SELECT * FROM order_items WHERE order_id = $1', [req.params.id]);
+    
+    // No check if order.rows[0].user_id === req.user.id !!!
+    res.json({ ...order.rows[0], items: items.rows });
+  } catch (err) { res.status(500).json({ error: err.message }); }
 });
 
-// A01: BAC - Change any user's email
-app.put('/api/users/:userId/email', async (req, res) => {
+// VULNERABILITY 3: BAC - Missing Admin Role Check
+app.get('/api/admin/users', authenticate, async (req, res) => {
   try {
-    await pool.query('UPDATE users SET email = $1 WHERE id = $2', [req.body.email, req.params.userId]);
-    res.json({ success: true, message: 'Email updated successfully' });
-  } catch (err) {
-    res.status(500).json({ error: err.message });
-  }
-});
-
-// A10: Error Disclosure
-app.post('/api/process', (req, res) => {
-  const result = req.body.data.length; // Crash if 'data' is missing
-  res.json({ length: result });
+    // No check for if (req.user.role === 'admin') !!!
+    const result = await pool.query('SELECT id, email, phone, address, role FROM users');
+    res.json(result.rows);
+  } catch (err) { res.status(500).json({ error: err.message }); }
 });
 
 const PORT = process.env.PORT || 3000;
